@@ -286,12 +286,6 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 // Set certificate chain file
                 SSLContext.setCertificateChainFile(ctx,
                         SSLHostConfig.adjustRelativePath(certificate.getCertificateChainFile()), false);
-                // Set revocation
-                SSLContext.setCARevocation(ctx,
-                        SSLHostConfig.adjustRelativePath(
-                                sslHostConfig.getCertificateRevocationListFile()),
-                        SSLHostConfig.adjustRelativePath(
-                                sslHostConfig.getCertificateRevocationListPath()));
             } else {
                 x509KeyManager = chooseKeyManager(kms);
                 String alias = certificate.getCertificateKeyAlias();
@@ -333,6 +327,15 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 break;
             }
             SSLContext.setVerify(ctx, value, sslHostConfig.getCertificateVerificationDepth());
+            // Set revocation. This applies to the server certificate from both
+            // PEM files and key stores. It must follow setVerify() since older
+            // tomcat-native versions apply the CRL to the X509_STORE that
+            // setVerify() initialises.
+            SSLContext.setCARevocation(ctx,
+                    SSLHostConfig.adjustRelativePath(
+                            sslHostConfig.getCertificateRevocationListFile()),
+                    SSLHostConfig.adjustRelativePath(
+                            sslHostConfig.getCertificateRevocationListPath()));
 
             if (tms != null) {
                 // Client certificate verification based on custom trust managers

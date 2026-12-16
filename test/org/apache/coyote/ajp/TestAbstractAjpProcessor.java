@@ -25,6 +25,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import javax.servlet.ServletContext;
 import javax.servlet.ServletException;
@@ -867,6 +868,211 @@ public class TestAbstractAjpProcessor extends TomcatBaseTest {
         validateCpong(ajpClient.cping());
 
         ajpClient.disconnect();
+    }
+
+
+    /*
+     * When a request is rejected before the request body is read, the body
+     * packet that the proxy has already sent must not be processed as the
+     * start of a new AJP request.
+     */
+    @Test(timeout = 60000)
+    public void testUnreadBodyPacketAfterRejectedRequest() throws Exception {
+        // The request is rejected because of the invalid host name
+        doTestUnreadBodyPacketAfterRejectedRequest(false, 400, "400");
+    }
+
+
+    /*
+     * As above but the request is rejected while the headers are being
+     * processed (too many headers) so the Content-Length header is never
+     * processed and the body packet is not swallowed when the response is
+     * finished.
+     */
+    @Test(timeout = 60000)
+    public void testUnreadBodyPacketAfterHeaderCountExceeded() throws Exception {
+        doTestUnreadBodyPacketAfterRejectedRequest(true, 500, "500");
+    }
+
+
+    private void doTestUnreadBodyPacketAfterRejectedRequest(boolean headerCountExceeded,
+            int expectedStatus, String expectedMessage) throws Exception {
+
+        Tomcat tomcat = getTomcatInstance();
+        if (headerCountExceeded) {
+            Assert.assertTrue(tomcat.getConnector().setProperty("maxHeaderCount", "1"));
+        }
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        RecordingServlet servlet = new RecordingServlet();
+        Tomcat.addServlet(ctx, "recording", servlet);
+        ctx.addServletMappingDecoded("/", "recording");
+
+        tomcat.start();
+
+        SimpleAjpClient ajpClient = new SimpleAjpClient();
+        ajpClient.setPort(getPort());
+        ajpClient.connect();
+
+        /*
+         * Build the body of the first body packet so that, if it is read as
+         * the next AJP message, it is a valid forward request for /injected.
+         * The two byte chunk length (514 = 0x0202) is read as the message type
+         * (FORWARD_REQUEST) and the method (GET) and the data that follows is
+         * read as the remainder of the forward request.
+         */
+        int bodyLength = 514;
+        ajpClient.setMethod("GET");
+        ajpClient.setUri("/injected");
+        TesterAjpMessage injectedMessage = ajpClient.createForwardMessage();
+        injectedMessage.end();
+        byte[] injectedBuffer = injectedMessage.getBuffer();
+        // Skip the 4 byte header, the message type and the method
+        int injectedLength = injectedMessage.getLen() - 6;
+        Assert.assertTrue(injectedLength <= bodyLength);
+        byte[] body = new byte[bodyLength];
+        System.arraycopy(injectedBuffer, 6, body, 0, injectedLength);
+
+        ajpClient.setMethod("POST");
+        ajpClient.setUri("/rejected");
+        TesterAjpMessage forwardMessage = ajpClient.createForwardMessage();
+        if (headerCountExceeded) {
+            forwardMessage.addHeader("X-Test", "a");
+        } else {
+            forwardMessage.addHeader("Host", "invalid_host");
+        }
+        forwardMessage.addHeader("Content-Length", Integer.toString(bodyLength));
+        forwardMessage.end();
+
+        TesterAjpMessage responseHeaders =
+                ajpClient.sendMessage(forwardMessage, ajpClient.createBodyMessage(body));
+        validateResponseHeaders(responseHeaders, expectedStatus, expectedMessage);
+        // End of response (skipping any response body). The connection is not
+        // to be re-used.
+        validateResponseEnd(readUntilResponseEnd(ajpClient), false);
+
+        // The connection should now be closed without any further messages
+        try {
+            TesterAjpMessage unexpected = ajpClient.readMessage();
+            Assert.fail("Unexpected message received [" + unexpected.getBuffer()[4] +
+                    "]. The connection should have been closed. Requests: " + servlet.getUris());
+        } catch (IOException expected) {
+            // Expected
+        }
+
+        Assert.assertFalse("The unread body packet was processed as a request: " + servlet.getUris(),
+                servlet.getUris().contains("/injected"));
+        Assert.assertFalse("The rejected request was processed: " + servlet.getUris(),
+                servlet.getUris().contains("/rejected"));
+
+        ajpClient.disconnect();
+    }
+
+
+    /*
+     * When a request that declares a request body is rejected before the body
+     * is read, the processing thread must not block waiting for a body packet
+     * that the proxy may never send. The response must be completed and the
+     * connection closed without the body being sent.
+     */
+    @Test(timeout = 60000)
+    public void testMissingBodyAfterRejectedRequest() throws Exception {
+
+        Tomcat tomcat = getTomcatInstance();
+        // Use a long timeout so a blocked processing thread is clearly detectable
+        Assert.assertTrue(tomcat.getConnector().setProperty("connectionTimeout", "30000"));
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        RecordingServlet servlet = new RecordingServlet();
+        Tomcat.addServlet(ctx, "recording", servlet);
+        ctx.addServletMappingDecoded("/", "recording");
+
+        tomcat.start();
+
+        SimpleAjpClient ajpClient = new SimpleAjpClient();
+        ajpClient.setPort(getPort());
+        ajpClient.connect();
+
+        // The request is rejected because of the invalid host name
+        ajpClient.setMethod("POST");
+        ajpClient.setUri("/rejected");
+        TesterAjpMessage forwardMessage = ajpClient.createForwardMessage();
+        forwardMessage.addHeader("Host", "invalid_host");
+        forwardMessage.addHeader("Content-Length", "10");
+        forwardMessage.end();
+
+        long start = System.nanoTime();
+
+        // Only the request headers are sent. The request body packet is never sent.
+        TesterAjpMessage responseHeaders = ajpClient.sendMessage(forwardMessage);
+        validateResponseHeaders(responseHeaders, 400, "400");
+        // End of response (skipping any response body). The connection is not
+        // to be re-used.
+        TesterAjpMessage endMessage;
+        try {
+            endMessage = readUntilResponseEnd(ajpClient);
+        } catch (IOException ioe) {
+            long durationMillis = (System.nanoTime() - start) / 1000000;
+            throw new AssertionError("The end of the response was not received after [" +
+                    durationMillis + "] ms: " + ioe);
+        }
+        validateResponseEnd(endMessage, false);
+
+        // The response must be completed without waiting for the request body
+        long durationMillis = (System.nanoTime() - start) / 1000000;
+        Assert.assertTrue("The processing thread blocked waiting for the request body for [" +
+                durationMillis + "] ms", durationMillis < 10000);
+
+        // The connection should now be closed without any further messages
+        try {
+            ajpClient.readMessage();
+            Assert.fail("Unexpected message received. The connection should have been closed");
+        } catch (IOException expected) {
+            // Expected
+        }
+
+        Assert.assertFalse("The rejected request was processed: " + servlet.getUris(),
+                servlet.getUris().contains("/rejected"));
+
+        ajpClient.disconnect();
+    }
+
+
+    /*
+     * Reads messages, skipping any response body chunks, until the end of
+     * response message is read and returns it.
+     */
+    private TesterAjpMessage readUntilResponseEnd(SimpleAjpClient ajpClient) throws IOException {
+        TesterAjpMessage message = ajpClient.readMessage();
+        // Body chunk messages have the type 0x03 at position 4
+        while (message.getBuffer()[4] == 0x03) {
+            message = ajpClient.readMessage();
+        }
+        return message;
+    }
+
+
+    private static final class RecordingServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private final List<String> uris = new CopyOnWriteArrayList<>();
+
+        @Override
+        protected void service(HttpServletRequest req, HttpServletResponse resp)
+                throws IOException {
+            uris.add(req.getRequestURI());
+            resp.setContentType("text/plain");
+            resp.getWriter().print("OK");
+        }
+
+        List<String> getUris() {
+            return uris;
+        }
     }
 
 

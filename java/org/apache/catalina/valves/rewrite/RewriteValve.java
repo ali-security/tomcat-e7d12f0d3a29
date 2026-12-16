@@ -544,7 +544,9 @@ public class RewriteValve extends ValveBase {
                     request.getCoyoteRequest().requestURI().toChars();
                     // Decoded and normalized URI
                     // Rewriting may have denormalized the URL
-                    String urlStringDecoded = RequestUtil.normalize(urlStringRewriteEncoded);
+                    // Normalize expects decoded input, so decode first
+                    String urlStringDecoded = UDecoder.URLDecode(urlStringRewriteEncoded, uriCharset);
+                    urlStringDecoded = RequestUtil.normalize(urlStringDecoded);
                     request.getCoyoteRequest().decodedURI().setString(null);
                     chunk = request.getCoyoteRequest().decodedURI().getCharChunk();
                     chunk.recycle();
